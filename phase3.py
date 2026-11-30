@@ -17,24 +17,17 @@ import phase2
 # ------------------------- Parameters -------------------------
 # (alignment parameters: see phase2.py; foreground threshold and ghost look: see phase1.py)
 STRIP = 128            # the median panorama is computed by vertical strips of 128 columns (limits memory)
-TOLERANCE = 8          # (pixels) a pixel is "moving" only if no background pixel within 8 px looks
-                       # like it: edges shifted by parallax between sweeps are not detected as motion
+TOLERANCE = 8          # use the local range of background colors to tolerate misaligned edges
 DILATE = 15           # (pixels) masks of moving objects are enlarged by this much, so that their
                        # blurry borders and shadows are avoided too
 GHOST_EVERY = 1.2      # (seconds) one candidate frame for the ghosts every 1.2 s
+GHOST_CHECK = 0.5      # (seconds) time offset for checking a candidate against neighboring frames
 # --------------------------------------------------------------
 
 
 def median_of_stack(stack, has_data):
-    """Per-pixel median over the frames that have data at that pixel: sort each
-    pixel's values, pushing the missing ones to the end, and take the middle of the
-    valid ones."""
-    stack = stack.astype(np.int16)
-    stack[~has_data] = 1000                      # larger than any value: sorted last
-    stack.sort(axis=0)
-    middle = np.maximum(has_data.sum(axis=0) - 1, 0) // 2
-    median = np.take_along_axis(stack, middle[None, ..., None].repeat(3, axis=-1), axis=0)[0]
-    return np.clip(median, 0, 255).astype(np.uint8)
+    """Return the median of the valid observations at each panorama pixel."""
+    return phase1.median_valid_pixels(stack, has_data, fallback=0)
 
 
 def median_panorama(images, valid, M, W, H):
@@ -60,7 +53,7 @@ def median_panorama(images, valid, M, W, H):
                 layers.append(cv2.warpAffine(img, ms, (x1 - x0, H)))
                 masks.append(mask)
         if layers:
-            pano[:, x0:x1] = median_of_stack(np.stack(layers), np.stack(masks))
+            pano[:, x0:x1] = median_of_stack(layers, masks)
     return pano
 
 
@@ -68,30 +61,65 @@ def moving_masks(images, valid, M, reference):
     """Mask of the moving objects in each frame: the pixels that differ from the reference
     background (same test as in Phase 1, done in the frame's own coordinates)."""
     h, w = images[0].shape[:2]
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * DILATE + 1, 2 * DILATE + 1))
     masks = []
     for img, m in zip(images, M):
         ref = cv2.warpAffine(reference, m, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
-        mask = phase1.foreground_mask(phase1.match_brightness(img, ref), ref, TOLERANCE)
+        mask = phase1.foreground_mask(phase1.match_brightness(img, ref, valid), ref, TOLERANCE)
         mask[valid == 0] = 0
-        masks.append(cv2.dilate(mask, kernel))
+        masks.append(mask)
     return masks
 
 
-def ghost_panorama(images, valid, M, clean):
-    """Phase 1's fading ghosts, in the panorama: every GHOST_EVERY seconds, the frame is
-    warped into the panorama and pasted on the clean panorama, so that it can be handled
-    exactly like a frame of a static camera by phase1.select_ghosts and phase1.ghost_image."""
+def confirm_motion(candidate, images, valid, M, t):
+    """Reject a candidate region when neighboring views agree it is static."""
+    h, w = candidate.shape
+    observed = np.zeros((h, w), bool)
+    evidence = np.zeros((h, w), bool)
+    gap = max(1, round(GHOST_CHECK / phase2.STEP))
+    inverse = cv2.invertAffineTransform(M[t])
+    for neighbor in (t - gap, t + gap):
+        if not 0 <= neighbor < len(images):
+            continue
+        transform = inverse @ np.vstack([M[neighbor], [0, 0, 1]])
+        visible = cv2.warpAffine(valid, transform, (w, h), flags=cv2.INTER_NEAREST)
+        overlap = (visible > 0) & (valid > 0)
+        if not (overlap & (candidate > 0)).any():
+            continue
+        reference = cv2.warpAffine(images[neighbor], transform, (w, h))
+        corrected = phase1.match_brightness(images[t], reference, overlap)
+        changed = phase1.foreground_mask(corrected, reference, TOLERANCE)
+        evidence |= (changed > 0) & overlap
+        observed |= overlap
+
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(candidate)
+    area = stats[:, cv2.CC_STAT_AREA]
+    seen = np.bincount(labels[observed], minlength=count)
+    changed = np.bincount(labels[evidence], minlength=count)
+    keep = (seen < 0.65 * area) | (changed >= 0.20 * seen)
+    keep[0] = False
+    return keep[labels].astype(np.uint8) * 255
+
+
+def ghost_panorama(images, valid, M, clean, masks):
+    """Warp foreground masks from the frame and blend them in panorama coordinates."""
     H, W = clean.shape[:2]
     step = max(1, round(GHOST_EVERY / phase2.STEP))
     margin = cv2.erode(valid, np.ones((phase1.FEATHER, phase1.FEATHER), np.uint8))  # room for feathering
-    frames, inside = [], []
+    occupied = np.zeros((H, W), bool)
+    visible_area = np.count_nonzero(margin)
+    chosen = []
     for t in range(0, len(images), step):
-        v = cv2.warpAffine(margin, M[t], (W, H), flags=cv2.INTER_NEAREST)
+        foreground = cv2.bitwise_and(masks[t], masks[t], mask=margin)
+        if not foreground.any():
+            continue
+        foreground = confirm_motion(foreground, images, valid, M, t)
+        warped_mask = cv2.warpAffine(foreground, M[t], (W, H), flags=cv2.INTER_NEAREST)
+        keep = phase1.select_regions(warped_mask, occupied, visible_area)
+        if not keep.any():
+            continue
         warped = cv2.warpAffine(images[t], M[t], (W, H))
-        frames.append(np.where(v[..., None] > 0, warped, clean))
-        inside.append(v)
-    chosen = phase1.select_ghosts(frames, clean, inside, step=1, tolerance=TOLERANCE)
+        chosen.append((warped, keep))
+        occupied |= keep
     return phase1.ghost_image(chosen, clean), len(chosen)
 
 
@@ -110,9 +138,11 @@ def process_video(video_path, out_dir="outputs"):
     print("Building the clean panorama...")
     penalty = np.full(len(cyl), float(w))        # other sweeps: only where the widest one fails
     penalty[widest] = 0
-    clean, covered = phase2.build_panorama(cyl, valid, M, W, H, penalty, avoid=masks)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * DILATE + 1, 2 * DILATE + 1))
+    avoid = (cv2.dilate(mask, kernel) for mask in masks)
+    clean, covered = phase2.build_panorama(cyl, valid, M, W, H, penalty, avoid=avoid)
     print("Building the ghost panorama...")
-    ghosts, n = ghost_panorama(cyl, valid, M, clean)
+    ghosts, n = ghost_panorama(cyl, valid, M, clean, masks)
     print(f"  moving objects pasted from {n} frames")
     box = phase2.crop_box(covered) if phase2.CROP else (slice(None), slice(None))
     cv2.imwrite(str(out_dir / f"{name}_panorama.png"), clean[box])

@@ -41,15 +41,19 @@ def read_frames(path):
 
     frames = []
     i = 0
-    while cap.grab():                 # move to the next frame
-        if i % step == 0:             # only decode and keep one frame every `step`
-            _, frame = cap.retrieve()
-            h, w = frame.shape[:2]
-            if w > WIDTH:
-                frame = cv2.resize(frame, (WIDTH, round(h * WIDTH / w)), interpolation=cv2.INTER_AREA)
-            frames.append(frame)
-        i += 1
-    cap.release()
+    try:
+        while cap.grab():
+            if i % step == 0:
+                ok, frame = cap.retrieve()
+                if ok and frame is not None:
+                    h, w = frame.shape[:2]
+                    if w > WIDTH:
+                        frame = cv2.resize(frame, (WIDTH, max(1, round(h * WIDTH / w))),
+                                           interpolation=cv2.INTER_AREA)
+                    frames.append(frame)
+            i += 1
+    finally:
+        cap.release()
     if not frames:
         raise ValueError(f"No frame could be read from: {path}")
     return frames
@@ -88,43 +92,72 @@ def align_frames(frames):
             aligned.append(frame)     # keep the frame as it is
             valid.append(ones)
         else:
-            # outside the original frame, BORDER_REPLICATE repeats the edge pixels:
-            # fine for the median, but marked as not valid so it is never pasted as a ghost
-            aligned.append(cv2.warpAffine(frame, M, (w, h), borderMode=cv2.BORDER_REPLICATE))
+            aligned.append(cv2.warpAffine(frame, M, (w, h)))
             v = cv2.warpAffine(ones, M, (w, h), flags=cv2.INTER_NEAREST)        # 0 outside
-            valid.append(cv2.erode(v, np.ones((FEATHER, FEATHER), np.uint8)))   # margin for feathering
+            valid.append(cv2.erode(v, np.ones((3, 3), np.uint8)))             # interpolation margin
             n_ok += 1
     return aligned, valid, n_ok
 
 
-def median_background(frames):
+def median_valid_pixels(frames, valid, fallback):
+    """Compute the channel medians, ignoring missing observations."""
+    stack = np.stack(frames).astype(np.uint16)
+    observed = np.stack(valid) > 0
+    stack[~observed] = 256
+    stack.sort(axis=0)
+    count = observed.sum(axis=0)
+    low = np.maximum(count - 1, 0) // 2
+    high = count // 2
+    first = np.take_along_axis(stack, low[None, ..., None], axis=0)[0]
+    second = np.take_along_axis(stack, high[None, ..., None], axis=0)[0]
+    return np.where(count[..., None] > 0, (first + second) // 2, fallback).astype(np.uint8)
+
+
+def median_background(frames, valid=None, fallback=None):
     """Temporal median: for each pixel, take the median value over time.
     A moving person covers a given pixel only for a short time, so the
     median picks the background value seen most of the time."""
-    return np.median(np.stack(frames), axis=0).astype(np.uint8)
+    if valid is None:
+        return np.median(np.stack(frames), axis=0, overwrite_input=True).astype(np.uint8)
+    background = np.empty_like(frames[0])
+    for left in range(0, background.shape[1], 64):
+        cols = slice(left, left + 64)
+        background[:, cols] = median_valid_pixels(
+            [frame[:, cols] for frame in frames], [mask[:, cols] for mask in valid], fallback[:, cols]
+        )
+    return background
 
 
-def mismatch(frames, background):
+def mismatch(frames, background, valid=None):
     """Average fraction of the pixels that differ from the background. With a good
     background, only the moving objects differ from it, so lower is better."""
-    return np.mean([(cv2.absdiff(f, background).max(axis=2) > DIFF_THRESHOLD).mean()
-                    for f in frames])
+    scores = []
+    for i, frame in enumerate(frames):
+        differs = cv2.absdiff(frame, background).max(axis=2) > DIFF_THRESHOLD
+        if valid is not None:
+            differs = differs[valid[i] > 0]
+        if differs.size:
+            scores.append(differs.mean())
+    return np.mean(scores) if scores else 1.0
 
 
-def match_brightness(frame, background):
-    """Compensate a global lighting change (e.g. a cloud): scale each color channel so
-    that the frame has the same median value as the background. The median ignores
-    the moving objects as long as they cover less than half of the image."""
-    gain = np.median(background, axis=(0, 1)) / np.maximum(np.median(frame, axis=(0, 1)), 1)
+def match_brightness(frame, background, valid=None):
+    """Estimate a bounded per-channel gain from valid, aligned midtone pixels."""
+    current, reference = frame[::4, ::4], background[::4, ::4]
+    usable = ((current > 12) & (current < 245) & (reference > 12) & (reference < 245)).all(axis=2)
+    if valid is not None:
+        usable &= valid[::4, ::4] > 0
+    if usable.sum() < 32:
+        return frame
+    ratios = reference[usable].astype(np.float32) / current[usable]
+    gain = np.clip(np.median(ratios, axis=0), 0.8, 1.25)
     return np.clip(frame * gain, 0, 255).astype(np.uint8)
 
 
 def foreground_mask(frame, background, tolerance=0):
     """Binary mask (0 or 255) of the pixels that differ from the background.
-    With tolerance > 0 (used in Phase 3), a pixel only counts if it differs from ALL the
-    background pixels within `tolerance` pixels: the frame is compared with the darkest
-    (erode) and brightest (dilate) background values nearby, so edges that are slightly
-    misaligned are not detected as moving."""
+    With tolerance > 0, each channel is compared with the range of nearby background
+    values. This suppresses differences near edges that are slightly misaligned."""
     if tolerance > 0:
         k = np.ones((2 * tolerance + 1, 2 * tolerance + 1), np.uint8)
         darkest, brightest = cv2.erode(background, k), cv2.dilate(background, k)
@@ -137,10 +170,25 @@ def foreground_mask(frame, background, tolerance=0):
     return mask
 
 
+def select_regions(mask, occupied, observable_area):
+    """Keep plausible, separated foreground regions in chronological order."""
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    keep = np.zeros(mask.shape, bool)
+    for k in range(1, count):
+        area = stats[k, cv2.CC_STAT_AREA]
+        if not MIN_BLOB * observable_area <= area <= MAX_BLOB * observable_area:
+            continue
+        x, y, w, h = stats[k, :4]
+        region = np.s_[y:y + h, x:x + w]
+        blob = labels[region] == k
+        if (blob & occupied[region]).sum() <= MAX_OVERLAP * area:
+            keep[region] |= blob
+    return keep
+
+
 def select_ghosts(frames, background, valid=None, step=GHOST_STEP, tolerance=0):
     """Choose what to paste back, going through the frames in time order
-    (one frame every `step`; Phase 3 passes frames that are already spaced out,
-    and a tolerance for foreground_mask).
+    (one frame every `step`).
     Each moving blob (connected component of the mask) is kept only if it does
     not overlap too much with the ghosts already kept, so copies don't pile up.
     Returns a list of (frame, mask of the blobs kept in that frame)."""
@@ -148,20 +196,13 @@ def select_ghosts(frames, background, valid=None, step=GHOST_STEP, tolerance=0):
     occupied = np.zeros((h, w), bool)    # pixels already covered by a ghost
     chosen = []
     for t in range(0, len(frames), step):
-        frame = match_brightness(frames[t], background)   # compensate global lighting changes
+        usable = None if valid is None else valid[t]
+        frame = match_brightness(frames[t], background, usable)
         mask = foreground_mask(frame, background, tolerance)
-        if valid is not None:
-            mask[valid[t] == 0] = 0      # never paste pixels the warped frame did not have
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
-        keep = np.zeros((h, w), bool)
-        for k in range(1, count):        # component 0 is the background
-            area = stats[k, cv2.CC_STAT_AREA]
-            if area < MIN_BLOB * h * w or area > MAX_BLOB * h * w:
-                continue                 # noise, or lighting change / bad alignment
-            blob = labels == k
-            if (blob & occupied).sum() > MAX_OVERLAP * area:
-                continue                 # this place already has a ghost
-            keep |= blob
+        if usable is not None:
+            margin = cv2.erode(usable, np.ones((FEATHER, FEATHER), np.uint8))
+            mask[margin == 0] = 0       # leave valid pixels around the mask for feathering
+        keep = select_regions(mask, occupied, h * w)
         if keep.any():
             chosen.append((frame, keep))
             occupied |= keep
@@ -197,9 +238,9 @@ def process_video(video_path, out_dir="outputs"):
 
     print("Trying camera-shake correction...")
     aligned, aligned_valid, n_ok = align_frames(frames)
-    aligned_background = median_background(aligned)
-    before = mismatch(frames, background)
-    after = mismatch(aligned, aligned_background)
+    aligned_background = median_background(aligned, aligned_valid, background)
+    before = mismatch(frames, background, aligned_valid)
+    after = mismatch(aligned, aligned_background, aligned_valid)
     print(f"  aligned {n_ok}/{len(frames)} frames; pixels differing from the background: "
           f"{before:.1%} without, {after:.1%} with")
     if after < (1 - MIN_GAIN) * before:

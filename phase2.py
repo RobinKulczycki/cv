@@ -34,18 +34,24 @@ def read_frames(path):
     cap = cv2.VideoCapture(str(path))
     if not cap.isOpened():
         raise FileNotFoundError(f"Could not open the video: {path}")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    if not np.isfinite(fps) or fps <= 0:
+        fps = 30.0
     frames, i, next_t = [], 0, 0.0
-    while cap.grab():
-        if i / fps >= next_t:
-            _, frame = cap.retrieve()
-            h, w = frame.shape[:2]
-            if w > WIDTH:
-                frame = cv2.resize(frame, (WIDTH, round(h * WIDTH / w)), interpolation=cv2.INTER_AREA)
-            frames.append(frame)
-            next_t += STEP
-        i += 1
-    cap.release()
+    try:
+        while cap.grab():
+            if i / fps >= next_t:
+                ok, frame = cap.retrieve()
+                if ok and frame is not None:
+                    h, w = frame.shape[:2]
+                    if w > WIDTH:
+                        frame = cv2.resize(frame, (WIDTH, max(1, round(h * WIDTH / w))),
+                                           interpolation=cv2.INTER_AREA)
+                    frames.append(frame)
+                next_t = max(next_t + STEP, i / fps)
+            i += 1
+    finally:
+        cap.release()
     if len(frames) < 2:
         raise ValueError(f"Not enough frames in: {path}")
     return frames
@@ -111,7 +117,7 @@ def estimate_motion(cyl, valid):
     center = np.float32([w / 2, h / 2])
 
     # 1. consecutive frames, chained to get a first estimate
-    pairs = []                                   # (i, j, angle, shift) motion from i to j
+    pairs = []                                   # (i, j, angle, shift, weight)
     angle, pos = np.zeros(n), np.zeros((n, 2))
     last, n_fail = (0.0, np.zeros(2)), 0
     for i in range(n - 1):
@@ -119,8 +125,10 @@ def estimate_motion(cyl, valid):
         if motion is None:                       # no reliable match (blur, blank wall...):
             motion = last                        # assume the camera kept the same motion
             n_fail += 1
+            weight = 0.05
         else:
-            pairs.append((i, i + 1, *motion))
+            weight = 1.0
+        pairs.append((i, i + 1, *motion, weight))
         a, t = motion
         angle[i + 1] = angle[i] - a
         pos[i + 1] = pos[i] - rot(angle[i + 1]) @ t
@@ -141,20 +149,32 @@ def estimate_motion(cyl, valid):
             # (e.g. repeated windows on a facade), not drift
             predicted = rot(angle[j]).T @ (pos[i] - pos[j])
             if np.abs(motion[1] - predicted).max() < 0.1 * w:
-                pairs.append((i, j, *motion))
+                pairs.append((i, j, *motion, 1.0))
                 n_loop += 1
 
     # 3. least squares. A motion (a, t) from i to j means:
     #    angle[j] - angle[i] = -a   and   pos[j] - pos[i] = -rot(angle[j]) @ t
     #    plus angle[0] = 0 and pos[0] = 0 to fix the reference.
-    A = np.zeros((len(pairs) + 1, n))
-    A[-1, 0] = 1
-    for k, (i, j, a, t) in enumerate(pairs):
-        A[k, i], A[k, j] = -1, 1
-    b_angle = np.array([-a for _, _, a, _ in pairs] + [0])
-    angle = np.linalg.lstsq(A, b_angle, rcond=None)[0]
-    b_pos = np.array([-rot(angle[j]) @ t for i, j, _, t in pairs] + [np.zeros(2)])
-    pos = np.linalg.lstsq(A, b_pos, rcond=None)[0]
+    # Accumulate the normal equations of the weighted graph directly.
+    # The anchor and the consecutive links make this system positive definite.
+    graph = np.zeros((n, n))
+    graph[0, 0] = 1
+    b_angle = np.zeros((n, 1))
+    for i, j, a, _, weight in pairs:
+        graph[i, i] += weight
+        graph[j, j] += weight
+        graph[i, j] -= weight
+        graph[j, i] -= weight
+        b_angle[i, 0] += weight * a
+        b_angle[j, 0] -= weight * a
+    _, angle = cv2.solve(graph, b_angle, flags=cv2.DECOMP_CHOLESKY)
+    angle = angle[:, 0]
+    b_pos = np.zeros((n, 2))
+    for i, j, _, t, weight in pairs:
+        delta = weight * (rot(angle[j]) @ t)
+        b_pos[i] += delta
+        b_pos[j] -= delta
+    _, pos = cv2.solve(graph, b_pos, flags=cv2.DECOMP_CHOLESKY)
 
     # level the panorama: remove the average roll of the camera
     mean = angle.mean()
@@ -192,9 +212,15 @@ def compensate_exposure(images, valid, M):
         both = (cv2.warpAffine(valid, A[:2], (w, h), flags=cv2.INTER_NEAREST) > 0) & (valid > 0)
         ratio = 1.0
         if both.mean() > 0.2:                    # enough overlap to compare
-            ratio = images[i][both].mean(axis=0) / np.maximum(nxt[both].mean(axis=0), 1)
+            first, second = images[i][::4, ::4], nxt[::4, ::4]
+            usable = both[::4, ::4] & (
+                (first > 16) & (first < 240) & (second > 16) & (second < 240)
+            ).all(axis=2)
+            if usable.sum() >= 64:
+                ratio = np.median(first[usable].astype(np.float32) / second[usable], axis=0)
         gains[i + 1] = gains[i] * np.clip(ratio, 0.8, 1.25)
     gains /= np.exp(np.log(gains).mean(axis=0))  # average gain = 1
+    gains = np.clip(gains, 0.67, 1.5).astype(np.float32)
     return [np.clip(img * g, 0, 255).astype(np.uint8) for img, g in zip(images, gains)]
 
 
@@ -227,24 +253,37 @@ def build_panorama(images, valid, M, W, H, penalty, avoid=None):
     frame a mask of pixels to use only as a last resort (moving people).
     A median of all the frames would be blurry: the camera does not turn exactly around
     its lens, so near and far objects shift differently between sweeps (parallax).
-    Consecutive frames of one sweep agree very well, so the cuts between them are invisible.
+    Consecutive frames of one sweep tend to agree more closely.
     Returns the panorama and a mask of the covered pixels."""
     h, w = images[0].shape[:2]
     center_dist = np.abs(np.arange(w, dtype=np.float32) - w / 2)[None, :].repeat(h, axis=0)
     center_dist[valid == 0] = np.inf             # no data: never chosen
     pano = np.zeros((H, W, 3), np.uint8)
     best = np.full((H, W), np.inf, np.float32)   # cost of the frame chosen so far
-    for i, (img, m) in enumerate(zip(images, M)):
-        if np.isinf(penalty[i]):
+    corners = np.float32([[0, 0], [w, 0], [0, h], [w, h]])
+    masks = avoid if avoid is not None else (None for _ in images)
+    for img, m, frame_penalty, mask in zip(images, M, penalty, masks):
+        if np.isinf(frame_penalty):
             continue
-        cost = center_dist + penalty[i]
-        if avoid is not None:
-            cost = cost + 4 * w * (avoid[i] > 0)  # worse than any other option
-        cost = cv2.warpAffine(cost, m, (W, H), flags=cv2.INTER_NEAREST, borderValue=np.inf)
-        better = cost < best
+        cost = center_dist + frame_penalty
+        if mask is not None:
+            cost = cost + 4 * w * (mask > 0)  # worse than any other option
+        extent = corners @ m[:, :2].T + m[:, 2]
+        left, top = np.maximum(0, np.floor(extent.min(axis=0)).astype(int) - 1)
+        right, bottom = np.minimum([W, H], np.ceil(extent.max(axis=0)).astype(int) + 1)
+        if right <= left or bottom <= top:
+            continue
+        region = np.s_[top:bottom, left:right]
+        local = m.copy()
+        local[:, 2] -= [left, top]
+        size = (right - left, bottom - top)
+        cost = cv2.warpAffine(cost, local, size, flags=cv2.INTER_NEAREST, borderValue=np.inf)
+        best_region = best[region]
+        better = cost < best_region
         if better.any():
-            pano[better] = cv2.warpAffine(img, m, (W, H))[better]
-            best[better] = cost[better]
+            pane = pano[region]
+            pane[better] = cv2.warpAffine(img, local, size)[better]
+            best_region[better] = cost[better]
     return pano, np.isfinite(best)
 
 
@@ -267,6 +306,22 @@ def crop_box(covered):
     return slice(top, bottom), slice(left, right)
 
 
+def expand_crop(covered, box):
+    """Expand an existing crop while each added row or column has full coverage."""
+    rows, cols = box
+    top, bottom, left, right = rows.start, rows.stop, cols.start, cols.stop
+    h, w = covered.shape
+    while top > 0 and covered[top - 1, left:right].all():
+        top -= 1
+    while bottom < h and covered[bottom, left:right].all():
+        bottom += 1
+    while left > 0 and covered[top:bottom, left - 1].all():
+        left -= 1
+    while right < w and covered[top:bottom, right].all():
+        right += 1
+    return slice(top, bottom), slice(left, right)
+
+
 def align_video(video_path):
     """Steps shared by Phases 2 and 3: read the frames, project them on the cylinder,
     find where each one goes in the panorama and equalize their exposure.
@@ -278,6 +333,7 @@ def align_video(video_path):
     print(f"  kept {len(frames)} frames of {w}x{h}")
     print("Projecting on a cylinder...")
     cyl, valid = to_cylinder(frames)
+    del frames
     print("Estimating the camera motion...")
     angle, pos = estimate_motion(cyl, valid)
     sweeps = split_sweeps(pos, w)
@@ -296,12 +352,15 @@ def process_video(video_path, out_dir="outputs"):
     name = Path(video_path).stem
 
     cyl, valid, M, W, H, widest = align_video(video_path)
-    print("Building the panorama from the widest sweep...")
-    penalty = np.full(len(cyl), np.inf)          # only the frames of the widest sweep
+    print("Building the panorama, with the widest sweep preferred...")
+    penalty = np.full(len(cyl), float(cyl[0].shape[1]))
     penalty[widest] = 0
     pano, covered = build_panorama(cyl, valid, M, W, H, penalty)
     if CROP:
-        pano = pano[crop_box(covered)]
+        preferred = np.zeros((H, W), np.uint8)
+        for i in widest:
+            preferred |= cv2.warpAffine(valid, M[i], (W, H), flags=cv2.INTER_NEAREST)
+        pano = pano[expand_crop(covered, crop_box(preferred > 0))]
     cv2.imwrite(str(out_dir / f"{name}_panorama.png"), pano)
     print(f"Done: {pano.shape[1]}x{pano.shape[0]} panorama saved in {out_dir}/")
 

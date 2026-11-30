@@ -8,6 +8,7 @@ The phase of each video is read from its name (group_X_phase1_static_..., group_
 group_X_phase3_pan_dynamic_...), unless --phase is given.
 """
 import argparse
+import re
 from pathlib import Path
 
 import phase1
@@ -21,12 +22,17 @@ PHASES = {1: phase1.process_video, 2: phase2.process_video, 3: phase3.process_vi
 def guess_phase(name):
     """Phase written in the file name, or None."""
     name = name.lower()
-    if "phase1" in name or "static" in name:
-        return 1
-    if "phase3" in name or "dynamic" in name:
+    explicit = re.search(r"phase([123])(?!\d)", name)
+    if explicit:
+        return int(explicit[1])
+    if "dynamic" in name and "pan" in name:
         return 3
-    if "phase2" in name or "pan" in name:
+    if "pan" in name:
         return 2
+    if "static" in name:
+        return 1
+    if "dynamic" in name:
+        return 3
     return None
 
 
@@ -62,6 +68,7 @@ def main():
     print(f"\nFinished: {len(videos) - len(failed)}/{len(videos)} videos processed, results in {args.output}/")
     if failed:
         print("Failed:", ", ".join(failed))
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
