@@ -2,7 +2,7 @@
 Usage:
     python run_all.py                          # videos/  -> outputs/
     python run_all.py my_videos my_results     # my_videos/ -> my_results/
-    python run_all.py challenge out --phase 3  # force the phase (if the file names do not say it)
+    python run_all.py phase3_videos phase3_test_outputs --phase 3  # force the phase (if the file names do not say it)
 
 The phase of each video is read from its name (group_X_phase1_static_..., group_X_phase2_pan_...,
 group_X_phase3_pan_dynamic_...), unless --phase is given.

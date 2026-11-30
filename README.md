@@ -41,7 +41,7 @@ python3 run_all.py videos outputs
 If all videos in the folder belong to a single phase and their names lack phase labels, specify it explicitly:
 
 ```bash
-python3 run_all.py challenge_videos challenge_outputs --phase 3
+python3 run_all.py phase3_videos phase3_test_outputs --phase 3
 ```
 
 The batch runner processes MP4, MOV, AVI, and MKV files. Run it separately for each folder if your recordings are split across multiple folders. The scripts create the output directory as needed.
@@ -79,7 +79,3 @@ The defaults are defined near the top of each script. Change one setting at a ti
 | Ghosts are too crowded | Increase `phase1.GHOST_STEP` for Phase 1 or `phase3.GHOST_EVERY` for Phase 3 to space candidate frames farther apart. |
 
 Objects that hide a background point in most of its observations can remain in the median. Camera translation during a pan can shift nearby and distant objects by different amounts, causing doubled edges or visible seams. Shadows and moving clouds can also be detected as foreground.
-
-## AI assistance
-
-The original group README records that Claude (Anthropic) assisted with the initial drafts of `phase2.py`, `phase3.py`, and `run_all.py`, and with the `tolerance` and `step` arguments added to `phase1.py`. Codex drafted the README and the challenge-robustness changes on this branch. The final technical report should record how the group reviewed and modified any AI-assisted work it submits.
