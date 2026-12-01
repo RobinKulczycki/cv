@@ -19,7 +19,7 @@ MAX_SHIFT = 0.10      # reject a motion that moves an image corner by more than 
                       # that is not hand shake, but RANSAC following a moving person
 MIN_GAIN = 0.10       # use the aligned frames only if they reduce the mismatch by at least 10%
 # Ghosts
-MIN_BLOB = 0.001      # ignore moving blobs smaller than 0.1% of the image (noise)
+MIN_BLOB = 0.00035    # keep small moving objects down to 0.035% of the image
 MAX_BLOB = 0.5        # ignore blobs bigger than 50% of the image (lighting change, bad alignment)
 MAX_OVERLAP = 0.2     # skip a blob if more than 20% of it is already covered by a ghost
                       # (lower = ghosts more separated; 0 = ghosts never touch)
@@ -154,7 +154,7 @@ def match_brightness(frame, background, valid=None):
     return np.clip(frame * gain, 0, 255).astype(np.uint8)
 
 
-def foreground_mask(frame, background, tolerance=0):
+def foreground_mask(frame, background, tolerance=0, threshold=None):
     """Binary mask (0 or 255) of the pixels that differ from the background.
     With tolerance > 0, each channel is compared with the range of nearby background
     values. This suppresses differences near edges that are slightly misaligned."""
@@ -164,19 +164,20 @@ def foreground_mask(frame, background, tolerance=0):
         diff = cv2.max(cv2.subtract(darkest, frame), cv2.subtract(frame, brightest)).max(axis=2)
     else:
         diff = cv2.absdiff(frame, background).max(axis=2)   # largest difference over B, G, R
-    mask = np.uint8(diff > DIFF_THRESHOLD) * 255
+    cutoff = DIFF_THRESHOLD if threshold is None else threshold
+    mask = np.uint8(diff > cutoff) * 255
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))    # remove noise specks
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8)) # fill holes in objects
     return mask
 
 
-def select_regions(mask, occupied, observable_area):
+def select_regions(mask, occupied, observable_area, min_blob=MIN_BLOB):
     """Keep plausible, separated foreground regions in chronological order."""
     count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
     keep = np.zeros(mask.shape, bool)
     for k in range(1, count):
         area = stats[k, cv2.CC_STAT_AREA]
-        if not MIN_BLOB * observable_area <= area <= MAX_BLOB * observable_area:
+        if not min_blob * observable_area <= area <= MAX_BLOB * observable_area:
             continue
         x, y, w, h = stats[k, :4]
         region = np.s_[y:y + h, x:x + w]

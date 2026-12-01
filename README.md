@@ -52,7 +52,7 @@ The batch runner processes MP4, MOV, AVI, and MKV files. Run it separately for e
 
 [`phase1.py`](phase1.py) samples frames across the video and estimates the background by taking the median at each pixel and color channel over time. It also tries to remove small camera shake using ORB feature matches and a RANSAC-based transform to the middle frame. It uses the aligned frames if alignment reduces the differing-pixel fraction by at least 10% on comparable areas. The aligned median excludes pixels outside a warped source frame and falls back to the unaligned median where no valid observation exists.
 
-The script estimates color gains from median pixel-wise brightness ratios in valid, midtone areas. It compares each corrected ghost candidate with the background to build a foreground mask. It removes small specks, fills small gaps, and rejects connected components that are unusually small, unusually large, or overlap too much with earlier copies. The selected foreground regions are blended from oldest to newest, with softened edges and increasing opacity.
+The script estimates color gains from median pixel-wise brightness ratios in valid, midtone areas. It compares each corrected ghost candidate with the background to build a foreground mask. It removes small specks, fills small gaps, and rejects connected components that are smaller than 0.035% of the image, unusually large, or overlap too much with earlier copies. The selected foreground regions are blended from oldest to newest, with softened edges and increasing opacity.
 
 ### Phase 2 · Panorama of a static scene
 
@@ -64,7 +64,7 @@ The script compensates for exposure differences using median brightness ratios i
 
 [`phase3.py`](phase3.py) reuses the Phase 2 alignment. It computes a reference panorama using the median of valid observations at each position. Each frame is compared with this reference. The comparison uses the local range of reference colors to tolerate small misalignments. It keeps the original foreground masks and expands copies of them to exclude a margin around moving objects during clean reconstruction.
 
-The final clean panorama prioritizes unmasked observations, with a preference for frames from the widest sweep. Masked pixels remain a fallback where a position has no unmasked observation. For the ghost panorama, the script checks candidate regions against nearby aligned frames. It drops regions that are well observed but show little motion, then warps the remaining masks and blends the selected copies over the clean reconstruction.
+The final clean panorama prioritizes unmasked observations, with a preference for frames from the widest sweep. Masked pixels remain a fallback where a position has no unmasked observation. For the ghost panorama, the script checks candidate regions against nearby aligned frames. It drops regions that are well observed but show little motion. A second, weaker foreground comparison recovers connected details within 14 pixels of a selected region and 6 pixels of motion evidence. The script blends the resulting masks over the clean reconstruction.
 
 ## Troubleshooting
 

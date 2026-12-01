@@ -204,16 +204,19 @@ def compensate_exposure(images, valid, M):
     next one where they overlap, chain the brightness ratios, and rescale every frame
     (one gain per color channel, about 1 on average)."""
     h, w = images[0].shape[:2]
+    stride = 4
+    sample_size = ((w + stride - 1) // stride, (h + stride - 1) // stride)
     gains = np.ones((len(images), 3))
     for i in range(len(images) - 1):
         # frame i+1 drawn in the coordinates of frame i
         A = np.linalg.inv(np.vstack([M[i], [0, 0, 1]])) @ np.vstack([M[i + 1], [0, 0, 1]])
-        nxt = cv2.warpAffine(images[i + 1], A[:2], (w, h))
         both = (cv2.warpAffine(valid, A[:2], (w, h), flags=cv2.INTER_NEAREST) > 0) & (valid > 0)
         ratio = 1.0
         if both.mean() > 0.2:                    # enough overlap to compare
-            first, second = images[i][::4, ::4], nxt[::4, ::4]
-            usable = both[::4, ::4] & (
+            # Scale the destination coordinates to compute only the pixels used by the gain.
+            first = images[i][::stride, ::stride]
+            second = cv2.warpAffine(images[i + 1], A[:2] / stride, sample_size)
+            usable = both[::stride, ::stride] & (
                 (first > 16) & (first < 240) & (second > 16) & (second < 240)
             ).all(axis=2)
             if usable.sum() >= 64:
