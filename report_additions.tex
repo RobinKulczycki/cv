@@ -1,0 +1,222 @@
+% =====================================================================
+% Additions to the report: Computer Vision Project - Group 05
+% Each block says whether it REPLACES an existing paragraph or is NEW.
+% All figures, numbers and parameters match the code and outputs/ in this repository.
+% Needs \usepackage{graphicx} (already used for your figures).
+% =====================================================================
+
+
+% ---------------------------------------------------------------------
+% 2.1 Phase 1 -- REPLACES the whole paragraph
+% Changes: rejection of large motions, invalid pixels in the median,
+% how the gain is computed, 0.1% -> 0.035% (MIN_BLOB in phase1.py),
+% ghost sampling stated exactly, reference to Fig. 1.
+% ---------------------------------------------------------------------
+\subsection{Phase 1 -- Static background reconstruction}
+Approximately 100 frames are sampled evenly over the video and resized
+to 960\,px wide. To compensate for camera shake, frames are aligned to
+the middle frame using ORB matches and a similarity transform estimated
+with RANSAC. Motions that move an image corner by more than 10\% of the
+width are rejected, since they come from RANSAC following a moving
+person rather than from hand shake. Alignment is retained only if it
+reduces the background mismatch by at least 10\%. The background is
+reconstructed using the per-pixel temporal median, which removes
+transient objects occupying a pixel in fewer than half of the samples.
+Unlike the mean, the median is not pulled towards the colour of passing
+objects. Pixels left without data after warping are excluded from the
+median, and the unaligned median is used where no observation remains.
+Before comparing a frame with the background, we correct its exposure
+with a per-channel gain, given by the median ratio between background
+and frame over midtone pixels and limited to $[0.8, 1.25]$. Foreground
+pixels are detected by a difference greater than 30 in at least one
+colour channel. A $5\times5$ opening and a $15\times15$ closing refine
+the mask. Ghost candidates are taken from every second sampled frame,
+i.e.\ about every 1.2\,s for a one-minute video. Connected components
+occupying less than 0.035\% or more than 50\% of the image, or
+overlapping previous ghosts by more than 20\%, are rejected. The
+remaining components are blended chronologically with opacity
+increasing from 0.3 to 1 and a $21\times21$ Gaussian blur to feather
+mask borders (Fig.~\ref{fig:phase1}).
+
+
+% ---------------------------------------------------------------------
+% 2.2 Phase 2 -- REPLACES the whole paragraph
+% Changes: frame sampling, how the focal length is estimated, failed
+% matches, loop closures (drift), pass detection, exposure gains,
+% strip spacing, seam selection, cropping, reference to Fig. 2.
+% ---------------------------------------------------------------------
+\subsection{Phase 2 -- Panorama of a static scene}
+We sample one frame every 0.25\,s, with at least 60 frames, and project
+them onto a cylinder of radius equal to the focal length $f$, which
+turns horizontal camera rotation into a sideways shift. To estimate
+$f$, we compute homographies $H$ between overlapping views. For a pure
+rotation, $K^{-1}HK$ is a rotation matrix, so we test values of $f$
+between $0.3w$ and $1.5w$ and keep the one that minimises its condition
+number. We fall back on $f = 0.8w$, about a $64^\circ$ field of view,
+when the estimate is unreliable. Once the frames are projected, we use
+ORB feature matching and RANSAC to estimate the rotation and
+translation between consecutive frames. When a match fails, we assume
+the previous motion with a low weight. Chaining these motions
+accumulates small errors, so a return pass does not land exactly on the
+previous one. To cancel this drift, each frame is also matched with up
+to three frames captured at least 2\,s later that show the same place.
+Matches that disagree with the chained estimate by more than 10\% of
+the width are discarded, as they come from repeated patterns such as
+windows. We then use weighted least squares over all these relative
+motions to work out the position and orientation of each frame. To keep
+the panorama level, we remove the average roll. A new pass starts when
+the camera turns back by more than 10\% of the image width. When the
+camera makes several passes over the same scene, we adjust the exposure
+of each frame with a per-channel gain, given by the median ratio to a
+common median reference over midtone pixels and limited to
+$[0.67, 1.5]$. We select frames from the pass that covers the widest
+horizontal area, spaced about a quarter of the frame width apart, and
+keep the centre of each frame, where distortion is lowest. Between
+neighbouring frames, we cut at the column with the smallest colour
+difference in the middle of their overlap and blend linearly over about
+1\% of the width on each side of the cut. Finally, we use the temporal
+median to fill the remaining gaps. We crop the panorama by repeatedly
+removing the border row or column with the most missing pixels, then
+extend the crop wherever other passes give full coverage
+(Fig.~\ref{fig:phase2}).
+
+
+% ---------------------------------------------------------------------
+% 2.3 Phase 3 -- REPLACES the whole paragraph
+% Changes: how misalignments are tolerated, definition of "clearer
+% frames", tile size / views / search range, colour range margin,
+% median fallback, ghost sampling, reference to Fig. 3.
+%
+% NOTE: "the same threshold as in Phase 1" is true only once
+% phase3.py:34 is fixed. It currently passes `valid` as the threshold,
+% which makes the cut-off about 1 instead of 30.
+% ---------------------------------------------------------------------
+\subsection{Phase 3 -- Dynamic panorama}
+We use the alignment from Phase 2 to compute a temporal median directly
+in panorama coordinates. We then warp the median back onto each frame
+and detect moving pixels with the same threshold as in Phase 1. To
+allow for small misalignments around background edges, a pixel is only
+marked as moving if it falls outside the range of median colours within
+8\,px, obtained by eroding and dilating the median. When selecting
+strips for the panorama, we give preference to clearer frames, using a
+cost that combines the mean difference to the median and the fraction
+of moving pixels. To retain more detail, we align up to ten nearby
+views captured at different times with each selected frame, using a
+homography or the Phase 2 poses when it fails. For each
+$32\times32$\,px tile of the frame, we search these views within
+$\pm32$\,px by comparing squared colour differences at quarter
+resolution. A tile must have at least two matches and be supported by
+at least one third of the views in which it is visible. We blend these
+details into the median while discarding regions whose colours fall
+more than 30 outside the local colour range of the median. Where no
+frame passes these tests, the median itself is kept. To create the
+ghost image, we project the foreground masks of one frame every 1.2\,s
+and their corresponding colours onto the panorama and blend them using
+the same method as in Phase 1 (Fig.~\ref{fig:phase3}).
+
+
+% ---------------------------------------------------------------------
+% 3 Results -- NEW text placed before the existing "Limitations"
+% paragraph, plus a table and a failure-case figure.
+% All values come from the PNGs in outputs/.
+% ---------------------------------------------------------------------
+\section{Results}
+We ran the pipeline on the recordings of all seven groups, i.e.\ 42
+videos of indoor and outdoor scenes, with the same parameters for every
+video.
+
+\textbf{Phase 1.} All fourteen backgrounds are free of people
+(Fig.~\ref{fig:phase1}). Ghost trails are clear when people stay at a
+moderate distance from the camera. When they walk close to it, their
+large silhouettes overlap and the ghost image becomes crowded. Foliage
+moving in the wind is sometimes detected as foreground
+(Fig.~\ref{fig:failures}), and people who remain visible for most of
+the video, e.g.\ at the far end of a corridor, survive the median as
+blurred shapes.
+
+\textbf{Phase 2.} All fourteen panoramas are assembled without visible
+drift or exposure steps (Fig.~\ref{fig:phase2}). This includes
+multi-pass recordings producing panoramas more than 3000\,px wide
+(Table~\ref{tab:sizes}). The remaining defects come from the recordings,
+such as sun flare, or appear in corners covered by a single frame.
+
+\textbf{Phase 3.} Most clean panoramas contain no visible people
+(Fig.~\ref{fig:phase3}). Residues remain where a person stood still: no
+frame observes the background behind them, so the median is kept and
+appears blurred (Fig.~\ref{fig:failures}). The quality of the ghost
+panoramas varies more between videos, with faint or missing ghosts when
+the foreground masks are noisy.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{ccccc}
+\hline
+ & \multicolumn{2}{c}{Phase 2} & \multicolumn{2}{c}{Phase 3} \\
+Group & Indoor & Outdoor & Indoor & Outdoor \\
+\hline
+1 & 1630 & 1819 & 1790 & 2349 \\
+2 & 4031 & 2018 & 2904 & 1805 \\
+3 & 1779 & 2130 & 1607 & 2440 \\
+4 & 3336 & 3114 & 2985 & 2796 \\
+5 & 1871 & 1943 & 1811 & 1819 \\
+6 & 1819 & 1529 & 1631 & 1511 \\
+7 & 1618 & 1244 & 1302 & 1331 \\
+\hline
+\end{tabular}
+\caption{Width in pixels of the cropped panoramas for each group
+(heights between 365 and 514\,px).}
+\label{tab:sizes}
+\end{table}
+
+% Copy the two images from outputs/ next to your .tex file.
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{group_1_phase3_pan_dynamic_outdoor_panorama.png}\\[2pt]
+\includegraphics[width=0.6\linewidth]{group_6_phase1_static_outdoor_ghosts.png}
+\caption{Failure cases. Top: blurred residue in the clean Phase 3
+panorama of group 1 outdoor, where a person stood still. Bottom: moving
+foliage detected as ghosts in the top right of the Phase 1 image of
+group 6 outdoor.}
+\label{fig:failures}
+\end{figure}
+
+% Limitations -- REPLACES the existing paragraph (now linked to the
+% observed cases).
+\textbf{Limitations.} Persistent occlusions can survive the median, as
+in the Phase 3 outdoor panorama of group 1. Tilt, focal-length errors
+and parallax can cause doubled edges or blurred detail, especially for
+nearby objects during a pan. Lighting changes, shadows and moving
+foliage can trigger false detections. Low-texture scenes make feature
+matching harder. Finally, we do not correct the orientation of the
+recordings: one video was decoded upside down, and its outputs keep
+this orientation.
+
+
+% ---------------------------------------------------------------------
+% Figure captions -- REPLACE the existing captions and add the labels
+% used above.
+% ---------------------------------------------------------------------
+% Figure 1:
+\caption{Phase 1 results for group 5, indoor (left) and outdoor
+(right). Top: clean background. Bottom: ghost image.}
+\label{fig:phase1}
+
+% Figure 2:
+\caption{Phase 2 panoramas for group 5, indoor (top) and outdoor
+(bottom).}
+\label{fig:phase2}
+
+% Figure 3:
+\caption{Phase 3 results for group 3 indoor (top two) and group 7
+outdoor (bottom two). For each video, the clean panorama is shown above
+the ghost panorama.}
+\label{fig:phase3}
+
+
+% ---------------------------------------------------------------------
+% 4 Contributions -- complete with each member's own work
+% ---------------------------------------------------------------------
+% Kulczycki Robin: <TODO>
+% <Name3>: <TODO>
+% <Name4>: <TODO>
