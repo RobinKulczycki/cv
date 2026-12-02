@@ -50,21 +50,21 @@ The batch runner processes MP4, MOV, AVI, and MKV files. Run it separately for e
 
 ### Phase 1 · Fixed camera
 
-[`phase1.py`](phase1.py) samples frames across the video and estimates the background by taking the median at each pixel and color channel over time. It also tries to remove small camera shake using ORB feature matches and a RANSAC-based transform to the middle frame. It uses the aligned frames if alignment reduces the fraction of pixels that differ from the estimated background enough.
+[`phase1.py`](phase1.py) samples frames across the video and estimates the background by taking the median at each pixel and color channel over time. It also tries to remove small camera shake using ORB feature matches and a RANSAC-based transform to the middle frame. It uses the aligned frames if alignment reduces the differing-pixel fraction by at least 10% on comparable areas. The aligned median excludes pixels outside a warped source frame and falls back to the unaligned median where no valid observation exists.
 
-The script compares each ghost candidate frame with the background to build a foreground mask. It removes small specks, fills small gaps, and rejects connected components that are unusually small, unusually large, or overlap too much with earlier copies. The selected foreground regions are blended from oldest to newest, with softened edges and increasing opacity.
+The script estimates color gains from median pixel-wise brightness ratios in valid, midtone areas. It compares each corrected ghost candidate with the background to build a foreground mask. It removes small specks, fills small gaps, and rejects connected components that are smaller than 0.035% of the image, unusually large, or overlap too much with earlier copies. The selected foreground regions are blended from oldest to newest, with softened edges and increasing opacity.
 
 ### Phase 2 · Panorama of a static scene
 
-[`phase2.py`](phase2.py) samples frames and projects them onto a cylinder so that a horizontal camera rotation approximately becomes a horizontal shift. ORB matches and RANSAC estimate motion between neighboring frames. Additional matches between frames that revisit the same area help a least-squares fit reduce accumulated drift.
+[`phase2.py`](phase2.py) samples frames and projects them onto a cylinder so that a horizontal camera rotation approximately becomes a horizontal shift. ORB matches and RANSAC estimate motion between neighboring frames. Additional matches between frames that revisit the same area help a least-squares fit reduce accumulated drift. If a neighboring match fails, the fit keeps a low-weight motion estimate based on the last available estimate.
 
-The script compensates for exposure differences using overlapping regions. It selects the widest sweep and assigns each panorama pixel to the valid frame that sees it closest to its horizontal center. It then trims uncovered borders.
+The script compensates for exposure differences using median brightness ratios in overlapping midtone regions, with limits on the final gains. It prefers frames from the widest sweep and uses other sweeps where that sweep provides no data. It selects source pixels near the horizontal center of a frame. The crop starts with the widest sweep and expands wherever other sweeps provide fully covered rows or columns.
 
 ### Phase 3 · Panorama of a dynamic scene
 
-[`phase3.py`](phase3.py) reuses the Phase 2 alignment. It computes a reference panorama using the median of valid observations at each position. Each frame is compared with this reference. The comparison tolerates small local brightness differences and misalignments, and dilation expands the resulting motion mask around foreground edges.
+[`phase3.py`](phase3.py) reuses the Phase 2 alignment. It computes a reference panorama using the median of valid observations at each position. Each frame is compared with this reference. The comparison uses the local range of reference colors to tolerate small misalignments. It keeps the original foreground masks and expands copies of them to exclude a margin around moving objects during clean reconstruction.
 
-The final clean panorama prioritizes unmasked observations, with a preference for frames from the widest sweep. Masked pixels remain a fallback where a position has no unmasked observation. For the ghost panorama, the script warps selected frames onto the panorama canvas and reuses the Phase 1 foreground selection and blending functions.
+The final clean panorama prioritizes unmasked observations, with a preference for frames from the widest sweep. Masked pixels remain a fallback where a position has no unmasked observation. For the ghost panorama, the script checks candidate regions against nearby aligned frames. It drops regions that are well observed but show little motion. A second, weaker foreground comparison recovers connected details within 14 pixels of a selected region and 6 pixels of motion evidence. The script blends the resulting masks over the clean reconstruction.
 
 ## Troubleshooting
 
