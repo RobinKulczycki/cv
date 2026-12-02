@@ -10,6 +10,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import panorama
+from phase1 import median_valid_pixels
+
 # ------------------------- Parameters -------------------------
 WIDTH = 960            # frames are resized to this width
 STEP = 0.25            # keep one frame every 0.25 s (about 240 frames for 1 minute)
@@ -29,7 +32,7 @@ CROP = True            # cut the black borders (False: keep the whole covered ar
 # --------------------------------------------------------------
 
 
-def read_frames(path):
+def read_frames(path, min_samples=0):
     """Read one frame every STEP seconds, resized to WIDTH."""
     cap = cv2.VideoCapture(str(path))
     if not cap.isOpened():
@@ -37,6 +40,10 @@ def read_frames(path):
     fps = cap.get(cv2.CAP_PROP_FPS)
     if not np.isfinite(fps) or fps <= 0:
         fps = 30.0
+    interval = STEP
+    count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+    if min_samples > 1 and np.isfinite(count) and count > 1:
+        interval = min(STEP, (count - 1) / (fps * (min_samples - 1)))
     frames, i, next_t = [], 0, 0.0
     try:
         while cap.grab():
@@ -48,7 +55,7 @@ def read_frames(path):
                         frame = cv2.resize(frame, (WIDTH, max(1, round(h * WIDTH / w))),
                                            interpolation=cv2.INTER_AREA)
                     frames.append(frame)
-                next_t = max(next_t + STEP, i / fps)
+                next_t = max(next_t + interval, i / fps)
             i += 1
     finally:
         cap.release()
@@ -57,13 +64,69 @@ def read_frames(path):
     return frames
 
 
-def to_cylinder(frames):
+def view_homography(source, target, matcher, size):
+    src, dst = panorama.matched_points(source, target, matcher, max_distance=56)
+    if len(src) < MIN_MATCHES:
+        return None
+    pose, inliers = cv2.findHomography(src, dst, cv2.RANSAC, RANSAC_THRESHOLD)
+    if (pose is None or not np.isfinite(pose).all()
+            or inliers.sum() < max(MIN_MATCHES, 0.3 * len(src))):
+        return None
+    span = np.ptp(dst[inliers.ravel() > 0], axis=0)
+    if np.any(span < 0.35 * np.array(size)):
+        return None
+    w, h = size
+    corners = np.float32([[[0, 0], [w, 0], [w, h], [0, h]]])
+    projected = cv2.perspectiveTransform(corners, pose)
+    if not np.isfinite(projected).all() or np.linalg.norm(projected - corners, axis=2).max() > 0.5 * w:
+        return None
+    return pose
+
+
+def estimate_focal(frames):
+    h, w = frames[0].shape[:2]
+    default = FOCAL * w
+    orb = cv2.ORB_create(nfeatures=N_FEATURES)
+    matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
+    
+    indices = np.unique(np.linspace(0, len(frames) - 1, min(25, len(frames)), dtype=int))
+    features = [panorama.features(frames[i], orb) for i in indices]
+    
+    center = np.float64([[1, 0, -w / 2], [0, 1, -h / 2], [0, 0, 1]])
+    focal = np.linspace(0.3, 1.5, 61) * w
+    errors = []
+    for first, second in zip(features, features[1:]):
+        pose = view_homography(first, second, matcher, (w, h))
+        if pose is None:
+            continue
+        
+        pose = center @ pose @ np.linalg.inv(center)
+        if np.linalg.norm(pose[:2, 2] / pose[2, 2]) < 0.07 * w:
+            continue
+
+        pair_errors = []
+        for f in focal:
+            K = np.diag([f, f, 1.0])
+            rotation = np.linalg.solve(K, pose @ K)
+            pair_errors.append(np.log(np.linalg.cond(rotation)))
+        errors.append(pair_errors)
+    if len(errors) >= 3:
+        score = np.median(errors, axis=0)
+        best = score.argmin()
+        baseline = np.argmin(np.abs(focal - default))
+        if 0 < best < len(focal) - 1 and score[best] < min(0.12, 0.8 * score[baseline]):
+            return float(focal[best])
+    return default
+
+def to_cylinder(frames, focal=None):
     """Project all frames onto a cylinder of radius f (the focal length).
     When the camera rotates horizontally, the cylindrical images of two frames differ
     by a simple shift: the rotation angle becomes a horizontal translation.
     Returns the projected images and their valid mask (0 where there is no data)."""
     h, w = frames[0].shape[:2]
-    f = FOCAL * w
+    if focal is None:
+        focal = FOCAL * w
+    f = focal
     u, v = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
     theta = (u - w / 2) / f                       # angle around the vertical axis
     map_x = f * np.tan(theta) + w / 2             # where that point is in the original image
@@ -86,14 +149,11 @@ def find_motion(feat_a, feat_b, matcher, center):
     point_b = rot(angle) @ point_a + shift (coordinates relative to the image center).
     Estimated from ORB matches with RANSAC, so wrong matches are ignored.
     Returns (angle, shift), or None if too few matches agree."""
-    (kp_a, des_a), (kp_b, des_b) = feat_a, feat_b
-    if des_a is None or des_b is None or len(des_a) < MIN_MATCHES or len(des_b) < MIN_MATCHES:
+    pa, pb = panorama.matched_points(feat_a, feat_b, matcher)
+    if len(pa) < MIN_MATCHES:
         return None
-    matches = matcher.match(des_a, des_b)
-    if len(matches) < MIN_MATCHES:
-        return None
-    pa = np.float32([kp_a[m.queryIdx].pt for m in matches]) - center
-    pb = np.float32([kp_b[m.trainIdx].pt for m in matches]) - center
+    pa = pa - center
+    pb = pb - center
     M, inliers = cv2.estimateAffinePartial2D(pa, pb, method=cv2.RANSAC,
                                              ransacReprojThreshold=RANSAC_THRESHOLD)
     if M is None or inliers.sum() < MIN_MATCHES:
@@ -111,7 +171,8 @@ def estimate_motion(cyl, valid):
     land exactly on the previous one."""
     orb = cv2.ORB_create(nfeatures=N_FEATURES)
     matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
-    feats = [orb.detectAndCompute(cv2.cvtColor(c, cv2.COLOR_BGR2GRAY), valid) for c in cyl]
+    feature_mask = cv2.compare(valid, 0, cv2.CMP_NE)  # ORB needs 255 to retain pixels at coarser scales
+    feats = [panorama.features(c, orb, feature_mask) for c in cyl]
     n = len(cyl)
     h, w = cyl[0].shape[:2]
     center = np.float32([w / 2, h / 2])
@@ -136,11 +197,11 @@ def estimate_motion(cyl, valid):
 
     # 2. same place, other sweep
     gap = max(2, round(LOOP_GAP / STEP))
-    n_loop = 0
     for i in range(n):
         later = np.arange(i + gap, n)
         dist = np.abs(pos[later, 0] - pos[i, 0])
-        candidates = later[dist < 0.5 * w][np.argsort(dist[dist < 0.5 * w])][:LOOP_PAIRS]
+        nearby = dist < 0.5 * w
+        candidates = later[nearby][np.argsort(dist[nearby])[:LOOP_PAIRS]]
         for j in candidates:
             motion = find_motion(feats[i], feats[j], matcher, center)
             if motion is None:
@@ -150,37 +211,30 @@ def estimate_motion(cyl, valid):
             predicted = rot(angle[j]).T @ (pos[i] - pos[j])
             if np.abs(motion[1] - predicted).max() < 0.1 * w:
                 pairs.append((i, j, *motion, 1.0))
-                n_loop += 1
 
-    # 3. least squares. A motion (a, t) from i to j means:
-    #    angle[j] - angle[i] = -a   and   pos[j] - pos[i] = -rot(angle[j]) @ t
-    #    plus angle[0] = 0 and pos[0] = 0 to fix the reference.
-    # Accumulate the normal equations of the weighted graph directly.
-    # The anchor and the consecutive links make this system positive definite.
-    graph = np.zeros((n, n))
-    graph[0, 0] = 1
-    b_angle = np.zeros((n, 1))
-    for i, j, a, _, weight in pairs:
-        graph[i, i] += weight
-        graph[j, j] += weight
-        graph[i, j] -= weight
-        graph[j, i] -= weight
-        b_angle[i, 0] += weight * a
-        b_angle[j, 0] -= weight * a
-    _, angle = cv2.solve(graph, b_angle, flags=cv2.DECOMP_CHOLESKY)
-    angle = angle[:, 0]
-    b_pos = np.zeros((n, 2))
-    for i, j, _, t, weight in pairs:
-        delta = weight * (rot(angle[j]) @ t)
-        b_pos[i] += delta
-        b_pos[j] -= delta
-    _, pos = cv2.solve(graph, b_pos, flags=cv2.DECOMP_CHOLESKY)
+    n_loop = len(pairs) - (n - 1)
+    return fit_poses(pairs, n)
+
+
+def fit_poses(pairs, n):
+    equations = np.zeros((len(pairs) + 1, n))
+    equations[-1, 0] = 1
+    angle_targets = np.zeros(len(equations))
+    for row, (i, j, a, _, weight) in enumerate(pairs):
+        scale = np.sqrt(weight)
+        equations[row, i], equations[row, j] = -scale, scale
+        angle_targets[row] = -scale * a
+    angle = np.linalg.lstsq(equations, angle_targets, rcond=None)[0]
+
+    position_targets = np.zeros((len(equations), 2))
+    for row, (_, j, _, t, weight) in enumerate(pairs):
+        position_targets[row] = -np.sqrt(weight) * (rot(angle[j]) @ t)
+    pos = np.linalg.lstsq(equations, position_targets, rcond=None)[0]
 
     # level the panorama: remove the average roll of the camera
     mean = angle.mean()
     angle = angle - mean
     pos = pos @ rot(-mean).T
-    print(f"  {n - 1 - n_fail}/{n - 1} consecutive motions measured, {n_loop} extra matches between sweeps")
     return angle, pos
 
 
@@ -189,8 +243,9 @@ def frame_to_panorama(angle, pos, w, h):
     and the panorama size."""
     center = np.array([w / 2, h / 2])
     corners = np.array([[0, 0], [w, 0], [0, h], [w, h]]) - center
-    M = [np.hstack([rot(a), (p - rot(a) @ center)[:, None]]) for a, p in zip(angle, pos)]
-    all_corners = np.vstack([corners @ rot(a).T + p for a, p in zip(angle, pos)])
+    rotations = [rot(a) for a in angle]
+    M = [np.column_stack((R, p - R @ center)) for R, p in zip(rotations, pos)]
+    all_corners = np.vstack([corners @ R.T + p for R, p in zip(rotations, pos)])
     origin = np.floor(all_corners.min(axis=0))
     for m in M:
         m[:, 2] -= origin                        # panorama starts at (0, 0)
@@ -198,33 +253,32 @@ def frame_to_panorama(angle, pos, w, h):
     return M, W, H
 
 
-def compensate_exposure(images, valid, M):
+def compensate_exposure(images, valid, poses, size):
     """The phone changes its exposure during the pan (e.g. when a window enters the view),
     which shows as brightness steps at the cuts between frames. Compare each frame with the
     next one where they overlap, chain the brightness ratios, and rescale every frame
     (one gain per color channel, about 1 on average)."""
-    h, w = images[0].shape[:2]
-    stride = 4
-    sample_size = ((w + stride - 1) // stride, (h + stride - 1) // stride)
-    gains = np.ones((len(images), 3))
-    for i in range(len(images) - 1):
-        # frame i+1 drawn in the coordinates of frame i
-        A = np.linalg.inv(np.vstack([M[i], [0, 0, 1]])) @ np.vstack([M[i + 1], [0, 0, 1]])
-        both = (cv2.warpAffine(valid, A[:2], (w, h), flags=cv2.INTER_NEAREST) > 0) & (valid > 0)
-        ratio = 1.0
-        if both.mean() > 0.2:                    # enough overlap to compare
-            # Scale the destination coordinates to compute only the pixels used by the gain.
-            first = images[i][::stride, ::stride]
-            second = cv2.warpAffine(images[i + 1], A[:2] / stride, sample_size)
-            usable = both[::stride, ::stride] & (
-                (first > 16) & (first < 240) & (second > 16) & (second < 240)
-            ).all(axis=2)
-            if usable.sum() >= 64:
-                ratio = np.median(first[usable].astype(np.float32) / second[usable], axis=0)
-        gains[i + 1] = gains[i] * np.clip(ratio, 0.8, 1.25)
-    gains /= np.exp(np.log(gains).mean(axis=0))  # average gain = 1
-    gains = np.clip(gains, 0.67, 1.5).astype(np.float32)
-    return [np.clip(img * g, 0, 255).astype(np.uint8) for img, g in zip(images, gains)]
+    small_size = tuple((length + 7) // 8 for length in size)
+    small_valid = valid[::8, ::8]
+    previews, footprints = [], []
+    for image, pose in zip(images, poses):
+        thumbnail = cv2.resize(image, small_valid.shape[::-1], interpolation=cv2.INTER_AREA)
+        small_pose = pose.copy()
+        small_pose[:, 2] /= 8
+        previews.append(cv2.warpAffine(thumbnail, small_pose, small_size))
+        footprints.append(panorama.warp_mask(small_valid, small_pose, small_size))
+
+    reference = median_valid_pixels(previews, footprints, fallback=0)
+    midtones = ((reference > 16) & (reference < 240)).all(axis=2)
+    corrected = []
+    for image, preview, visible in zip(images, previews, footprints):
+        usable = visible & midtones & ((preview > 16) & (preview < 240)).all(axis=2)
+        if usable.sum() >= 32:
+            ratios = reference[usable] / preview[usable].astype(np.float32)
+            gain = np.clip(np.median(ratios, axis=0), 0.67, 1.5)
+            image = cv2.multiply(image, tuple(gain.astype(float)))
+        corrected.append(image)
+    return corrected
 
 
 def split_sweeps(pos, w):
@@ -246,67 +300,6 @@ def split_sweeps(pos, w):
             direction, extreme = -direction, i
     turns.append(len(x))
     return [np.arange(a, b) for a, b in zip(turns[:-1], turns[1:]) if b > a]
-
-
-def build_panorama(images, valid, M, W, H, penalty, avoid=None):
-    """Copy each panorama pixel from a single frame: the one that sees it closest to its
-    center (where the image is the least distorted), plus a penalty per frame:
-    0 for the preferred frames, a large value for frames used only where the preferred
-    ones have nothing, infinity for frames never used. In Phase 3, `avoid` gives for each
-    frame a mask of pixels to use only as a last resort (moving people).
-    A median of all the frames would be blurry: the camera does not turn exactly around
-    its lens, so near and far objects shift differently between sweeps (parallax).
-    Consecutive frames of one sweep tend to agree more closely.
-    Returns the panorama and a mask of the covered pixels."""
-    h, w = images[0].shape[:2]
-    center_dist = np.abs(np.arange(w, dtype=np.float32) - w / 2)[None, :].repeat(h, axis=0)
-    center_dist[valid == 0] = np.inf             # no data: never chosen
-    pano = np.zeros((H, W, 3), np.uint8)
-    best = np.full((H, W), np.inf, np.float32)   # cost of the frame chosen so far
-    corners = np.float32([[0, 0], [w, 0], [0, h], [w, h]])
-    masks = avoid if avoid is not None else (None for _ in images)
-    for img, m, frame_penalty, mask in zip(images, M, penalty, masks):
-        if np.isinf(frame_penalty):
-            continue
-        cost = center_dist + frame_penalty
-        if mask is not None:
-            cost = cost + 4 * w * (mask > 0)  # worse than any other option
-        extent = corners @ m[:, :2].T + m[:, 2]
-        left, top = np.maximum(0, np.floor(extent.min(axis=0)).astype(int) - 1)
-        right, bottom = np.minimum([W, H], np.ceil(extent.max(axis=0)).astype(int) + 1)
-        if right <= left or bottom <= top:
-            continue
-        region = np.s_[top:bottom, left:right]
-        local = m.copy()
-        local[:, 2] -= [left, top]
-        size = (right - left, bottom - top)
-        cost = cv2.warpAffine(cost, local, size, flags=cv2.INTER_NEAREST, borderValue=np.inf)
-        best_region = best[region]
-        better = cost < best_region
-        if better.any():
-            pane = pano[region]
-            pane[better] = cv2.warpAffine(img, local, size)[better]
-            best_region[better] = cost[better]
-    return pano, np.isfinite(best)
-
-
-def crop_box(covered):
-    """Rectangle without black borders. Shave the side (top, bottom, left or right)
-    that has the most empty pixels, one row or column at a time, until no side has
-    any empty pixel left. Returns the rows and columns to keep (use as pano[box])."""
-    empty = ~covered
-    top, bottom, left, right = 0, empty.shape[0], 0, empty.shape[1]
-    while bottom - top > 10 and right - left > 10:
-        e = empty[top:bottom, left:right]
-        sides = [e[0].mean(), e[-1].mean(), e[:, 0].mean(), e[:, -1].mean()]
-        k = int(np.argmax(sides))
-        if sides[k] == 0:
-            break
-        if k == 0: top += 1
-        elif k == 1: bottom -= 1
-        elif k == 2: left += 1
-        else: right -= 1
-    return slice(top, bottom), slice(left, right)
 
 
 def expand_crop(covered, box):
@@ -331,11 +324,13 @@ def align_video(video_path):
     Returns the frames (cylindrical), their valid mask, their 2x3 matrices to the
     panorama, the panorama size, and the frames of the widest sweep."""
     print("Reading frames...")
-    frames = read_frames(video_path)
+    frames = read_frames(video_path, min_samples=60)
     h, w = frames[0].shape[:2]
     print(f"  kept {len(frames)} frames of {w}x{h}")
     print("Projecting on a cylinder...")
-    cyl, valid = to_cylinder(frames)
+    focal = estimate_focal(frames)
+    print(f"  focal length: {focal:.0f} px at {w}")
+    cyl, valid = to_cylinder(frames, focal)
     del frames
     print("Estimating the camera motion...")
     angle, pos = estimate_motion(cyl, valid)
@@ -344,7 +339,8 @@ def align_video(video_path):
     print(f"  {len(sweeps)} sweeps; widest: frames {widest[0]}-{widest[-1]}")
     M, W, H = frame_to_panorama(angle, pos, w, h)
     print("Equalizing the exposure...")
-    cyl = compensate_exposure(cyl, valid, M)
+    if len(sweeps) > 1:
+        cyl = compensate_exposure(cyl, valid, M, (W, H))
     return cyl, valid, M, W, H, widest
 
 
@@ -355,15 +351,14 @@ def process_video(video_path, out_dir="outputs"):
     name = Path(video_path).stem
 
     cyl, valid, M, W, H, widest = align_video(video_path)
-    print("Building the panorama, with the widest sweep preferred...")
-    penalty = np.full(len(cyl), float(cyl[0].shape[1]))
-    penalty[widest] = 0
-    pano, covered = build_panorama(cyl, valid, M, W, H, penalty)
+    print("Building the panorama")
+    reference = panorama.median_panorama(cyl, valid, M, W, H)
+    sources = panorama.strip_sources(M, widest, valid.shape)
+    pano = panorama.stitch(cyl, valid, M, sources, reference)
     if CROP:
-        preferred = np.zeros((H, W), np.uint8)
-        for i in widest:
-            preferred |= cv2.warpAffine(valid, M[i], (W, H), flags=cv2.INTER_NEAREST)
-        pano = pano[expand_crop(covered, crop_box(preferred > 0))]
+        covered = panorama.coverage(valid, M, (W, H))
+        preferred = panorama.coverage(valid, (M[i] for i in widest), (W, H))
+        pano = pano[expand_crop(covered, panorama.crop_box(preferred))]
     cv2.imwrite(str(out_dir / f"{name}_panorama.png"), pano)
     print(f"Done: {pano.shape[1]}x{pano.shape[0]} panorama saved in {out_dir}/")
 
